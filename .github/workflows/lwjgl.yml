@@ -1,0 +1,270 @@
+name: LWJGL Build
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - master
+
+permissions:
+  contents: read
+
+env:
+  S3_PARAMS: --cache-control "public,must-revalidate,proxy-revalidate,max-age=0"
+
+jobs:
+  linux:
+    name: Linux ${{ matrix.ARCH }}
+    runs-on: ${{ matrix.RUNNER }}
+    container: ${{ matrix.CONTAINER }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - ARCH: x64
+            RUNNER: ubuntu-latest
+            # Build against glibc 2.28 with GCC 15.
+            CONTAINER: almalinux:8@sha256:4a87d2615a770506e204c27d6248ac97f4df67f4e41e2e9c47c81f0ed0be98cb
+            CPU_FLAGS: -march=x86-64-v2
+          - ARCH: arm64
+            RUNNER: ubuntu-24.04-arm
+            DEB_ARCH: arm64
+            # Keep the exported function table locally bound on AArch64.
+            CMAKE_PARAMS: -DCMAKE_SHARED_LINKER_FLAGS=-Wl,-Bsymbolic-functions
+          - ARCH: ppc64le
+            RUNNER: ubuntu-24.04
+            DEB_ARCH: ppc64el
+            TRIPLET: powerpc64le-linux-gnu
+            CPU_FLAGS: -mcpu=powerpc64le
+          - ARCH: riscv64
+            RUNNER: ubuntu-24.04
+            DEB_ARCH: riscv64
+            TRIPLET: riscv64-linux-gnu
+            CPU_FLAGS: -march=rv64g
+    env:
+      TRIPLET: ${{ matrix.TRIPLET }}
+      DEB_ARCH: ${{ matrix.DEB_ARCH }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Install build dependencies and activate GCC 15
+        if: matrix.ARCH == 'x64'
+        run: |
+          dnf -y install git epel-release dnf-plugins-core wget
+          wget https://pkgs.sysadmins.ws/el8/base/x86_64/raven-release-1.0.2-1.el8.noarch.rpm
+          rpm -ivh raven-release-1.0.2-1.el8.noarch.rpm
+          dnf config-manager --set-enabled powertools
+          dnf config-manager --set-enabled raven-extras
+          dnf -y install gcc-toolset-15-gcc gcc-toolset-15-gcc-c++ make cmake python3 pkgconf-pkg-config awscli
+          dnf -y install alsa-lib-devel pulseaudio-libs-devel portaudio-devel jack-audio-connection-kit-devel dbus-devel pipewire-devel
+          source /opt/rh/gcc-toolset-15/enable
+          test "$(gcc -dumpversion)" = 15
+          echo /opt/rh/gcc-toolset-15/root/usr/bin >> "$GITHUB_PATH"
+          echo "LD_LIBRARY_PATH=$LD_LIBRARY_PATH" >> "$GITHUB_ENV"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Configure Ubuntu ports
+        if: matrix.TRIPLET
+        run: |
+          sudo sed -i '/^Architectures:/d; /^Types:/a Architectures: amd64' /etc/apt/sources.list.d/ubuntu.sources
+          sudo tee /etc/apt/sources.list.d/ci-ubuntu-ports.sources >/dev/null <<EOF
+          Types: deb
+          URIs: https://ports.ubuntu.com/ubuntu-ports/
+          Suites: noble noble-updates noble-backports noble-security
+          Components: main restricted universe multiverse
+          Architectures: $DEB_ARCH
+          Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
+          EOF
+          sudo dpkg --add-architecture "$DEB_ARCH"
+      - name: Install GCC 14 and build dependencies
+        if: matrix.ARCH != 'x64'
+        run: |
+          sudo apt-get update
+          if [[ -n "$TRIPLET" ]]; then
+            toolchain=("gcc-14-$TRIPLET" "g++-14-$TRIPLET" "libc6-dev-$DEB_ARCH-cross")
+          else
+            toolchain=(gcc-14 g++-14)
+          fi
+          sudo apt-get -yq --no-install-recommends install "${toolchain[@]}" cmake pkg-config \
+            libpulse-dev:$DEB_ARCH \
+            portaudio19-dev:$DEB_ARCH \
+            libasound2-dev:$DEB_ARCH \
+            libjack-dev:$DEB_ARCH \
+            libdbus-1-dev:$DEB_ARCH \
+            libpipewire-0.3-dev:$DEB_ARCH
+      - name: Configure build
+        env:
+          CFLAGS: -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0 ${{ matrix.CPU_FLAGS }}
+          CXXFLAGS: ${{ matrix.CPU_FLAGS }}
+        run: |
+          target=()
+          if [[ -n "$TRIPLET" ]]; then
+            export CC="$TRIPLET-gcc-14" CXX="$TRIPLET-g++-14"
+            export PKG_CONFIG_LIBDIR="/usr/lib/$TRIPLET/pkgconfig:/usr/share/pkgconfig"
+            target=(-DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR=${{ matrix.ARCH }})
+          elif [[ "${{ matrix.ARCH }}" == arm64 ]]; then
+            export CC=gcc-14 CXX=g++-14
+          else
+            export CC=gcc CXX=g++
+          fi
+          cmake -B build \
+            -DALSOFT_REQUIRE_RTKIT=ON \
+            -DALSOFT_REQUIRE_ALSA=ON \
+            -DALSOFT_REQUIRE_OSS=ON \
+            -DALSOFT_REQUIRE_PORTAUDIO=ON \
+            -DALSOFT_REQUIRE_PULSEAUDIO=ON \
+            -DALSOFT_REQUIRE_JACK=ON \
+            -DALSOFT_REQUIRE_PIPEWIRE=ON \
+            -DALSOFT_EMBED_HRTF_DATA=YES \
+            -DCMAKE_BUILD_TYPE=Release ${{ matrix.CMAKE_PARAMS }} "${target[@]}"
+      - name: Build
+        run: |
+          cmake --build build --parallel
+          "${TRIPLET:+$TRIPLET-}strip" build/libopenal.so
+      - name: Check glibc 2.28 compatibility
+        if: matrix.ARCH == 'x64'
+        run: |
+          lib=build/libopenal.so
+          version=$(readelf -W --version-info "$lib" | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -1)
+          echo "$lib requires $version (maximum GLIBC_2.28)"
+          printf '%s\n' "$version" GLIBC_2.28 | sort -VC
+      - name: Record git revision
+        run: |
+          git config --global --add safe.directory "$PWD"
+          git log --first-parent --pretty=format:%H --skip 1 -n 1 > libopenal.so.git
+      - name: Upload artifacts
+        env: &aws
+          AWS_DEFAULT_REGION: us-east-1
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+        run: |
+          aws s3 cp build/libopenal.so s3://lwjgl-build/nightly/linux/${{ matrix.ARCH }}/ ${{ env.S3_PARAMS }}
+          aws s3 cp libopenal.so.git s3://lwjgl-build/nightly/linux/${{ matrix.ARCH }}/ ${{ env.S3_PARAMS }}
+
+  freebsd:
+    name: FreeBSD x64
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Start VM
+        uses: cross-platform-actions/action@30cde56b87a128507bebea9531205087890ee360 # v1.8.0
+        with:
+          operating_system: freebsd
+          architecture: x86-64
+          version: '14.4'
+          memory: 4G
+      - name: Install build dependencies
+        shell: cpa.sh {0}
+        run: sudo pkg install -y git cmake pkgconf gmake
+      - name: Install dependencies
+        shell: cpa.sh {0}
+        run: sudo pkg install -y git alsa-lib pulseaudio portaudio jackit dbus pipewire
+      - name: Configure build
+        shell: cpa.sh {0}
+        run: |
+          cmake -B build \
+            -DALSOFT_REQUIRE_RTKIT=ON \
+            -DALSOFT_REQUIRE_ALSA=ON \
+            -DALSOFT_REQUIRE_OSS=ON \
+            -DALSOFT_REQUIRE_PORTAUDIO=ON \
+            -DALSOFT_REQUIRE_PULSEAUDIO=ON \
+            -DALSOFT_REQUIRE_JACK=ON \
+            -DALSOFT_REQUIRE_PIPEWIRE=ON \
+            -DALSOFT_EMBED_HRTF_DATA=YES \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_FLAGS="-march=x86-64-v2 -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0" -DCMAKE_CXX_FLAGS="-march=x86-64-v2"
+      - name: Build
+        shell: cpa.sh {0}
+        run: |
+          cmake --build build
+          strip build/libopenal.so
+      - name: Record git revision
+        run: |
+          git config --global --add safe.directory "$PWD"
+          git log --first-parent --pretty=format:%H --skip 1 -n 1 > libopenal.so.git
+      - name: Upload artifacts
+        env: *aws
+        run: |
+          aws s3 cp build/libopenal.so s3://lwjgl-build/nightly/freebsd/x64/ ${{ env.S3_PARAMS }}
+          aws s3 cp libopenal.so.git s3://lwjgl-build/nightly/freebsd/x64/ ${{ env.S3_PARAMS }}
+
+  macos:
+    name: macOS ${{ matrix.ARCH }}
+    runs-on: ${{ matrix.RUNNER }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - ARCH: x64
+            RUNNER: macos-26-intel
+            PLATFORM: x86_64
+            CPU_FLAGS: -march=x86-64-v3
+          - ARCH: arm64
+            RUNNER: lwjgl-macos-26-arm64
+            PLATFORM: arm64
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Configure build
+        env:
+          CFLAGS: ${{ matrix.CPU_FLAGS }}
+          CXXFLAGS: ${{ matrix.CPU_FLAGS }}
+        run: |
+          cmake -B build -DALSOFT_REQUIRE_COREAUDIO=ON -DALSOFT_EMBED_HRTF_DATA=YES -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=12.0 -DCMAKE_OSX_ARCHITECTURES=${{ matrix.PLATFORM }}
+      - name: Build
+        run: |
+          cmake --build build --parallel
+          strip -u -r build/libopenal.dylib
+      - name: Record git revision
+        run: git log --first-parent --pretty=format:%H --skip 1 -n 1 > libopenal.dylib.git
+      - name: Upload artifacts
+        env: *aws
+        run: |
+          aws s3 cp build/libopenal.dylib s3://lwjgl-build/nightly/macosx/${{ matrix.ARCH }}/ ${{ env.S3_PARAMS }}
+          aws s3 cp libopenal.dylib.git s3://lwjgl-build/nightly/macosx/${{ matrix.ARCH }}/ ${{ env.S3_PARAMS }}
+
+  windows:
+    name: Windows ${{ matrix.ARCH }}
+    runs-on: ${{ matrix.RUNNER }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - ARCH: x64
+            RUNNER: windows-2025
+            PLATFORM: x64
+            CPU_FLAGS: /arch:SSE4.2
+          - ARCH: arm64
+            RUNNER: windows-11-arm
+            PLATFORM: ARM64
+    defaults:
+      run:
+        shell: cmd
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Configure build
+        env:
+          CFLAGS: ${{ matrix.CPU_FLAGS }}
+          CXXFLAGS: ${{ matrix.CPU_FLAGS }}
+        run: cmake -B build -G "Visual Studio 18 2026" -A ${{ matrix.PLATFORM }} -DALSOFT_REQUIRE_WINMM=ON -DALSOFT_REQUIRE_DSOUND=ON -DALSOFT_REQUIRE_WASAPI=ON -DALSOFT_EMBED_HRTF_DATA=ON -DALSOFT_EAX=OFF -DCMAKE_MSVC_RUNTIME_LIBRARY="MultiThreaded$<$<CONFIG:Debug>:Debug>"
+      - name: Build
+        run: cmake --build build --parallel --config Release
+      - name: Record git revision
+        run: git log --first-parent --pretty=format:%%H --skip 1 -n 1 > OpenAL.dll.git
+      - name: Upload artifacts
+        env: *aws
+        run: |
+          aws s3 cp build\Release\OpenAL32.dll s3://lwjgl-build/nightly/windows/${{ matrix.ARCH }}/OpenAL.dll ${{ env.S3_PARAMS }} || exit /b 1
+          aws s3 cp OpenAL.dll.git s3://lwjgl-build/nightly/windows/${{ matrix.ARCH }}/ ${{ env.S3_PARAMS }}
